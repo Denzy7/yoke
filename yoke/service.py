@@ -173,7 +173,7 @@ class Service:
         self.client_path = client_path
         self.status_length = bufsize
         # File that remembers the last layout. With it, the joystick exists before the phone connects and
-        # stays when it disconnects, for programs that only look for joysticks when they start.
+        # stays when it disconnects, so programs do not see it come and go.
         self.keep = keep
         if keep:
             try:
