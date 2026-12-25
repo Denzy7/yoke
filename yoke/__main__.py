@@ -15,12 +15,13 @@ def main():
     parser.add_argument('--iface', type=str, default='auto', help='IP of network interface (card) to listen on')
     parser.add_argument('--port', type=int, default=0, help='port to listen on')
     parser.add_argument('--buffer', type=int, default=64, help='socket buffer length, in bytes (larger buffers add more lag, but allow for more complex gamepads)')
+    parser.add_argument('--keep-joystick', metavar='FILE', default=None, help='remember the layout in FILE and keep the joystick present even while no phone is connected')
     args = parser.parse_args()
 
     service = None
 
     try:
-        service = yoke.Service(args.name, args.id, args.iface, args.port, args.buffer)
+        service = yoke.Service(args.name, args.id, args.iface, args.port, args.buffer, keep=args.keep_joystick)
         service.run()
     except KeyboardInterrupt:
         pass

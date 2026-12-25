@@ -72,6 +72,9 @@ sudo apt install gamepadtool
 gamepadtool   # to run
 ```
 
+### Connecting the phone later
+Some programs only look for joysticks when they start. `--keep-joystick FILE` remembers the last layout in FILE, creates the joystick right away and keeps it when the phone disconnects, so the phone can connect later.
+
 ### Multiple virtual devices on the same machine
 Each `yoke` process creates one virtual device. To run multiple processes on the same machine make sure to give them different `--id` numbers (any integer greater than 0).
 

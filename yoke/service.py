@@ -65,6 +65,12 @@ class Device:
     def flush(self):
         self.device.syn()
 
+    def rest(self):
+        # Let go of everything: axes at their rest value, buttons released.
+        for e in self.events:
+            self.device.emit(e, abs_rest_value(e) if e in ABS_EVENTS else 0, False)
+        self.device.syn()
+
     def close(self):
         if self.device is not None:
             self.device.destroy()
@@ -84,6 +90,7 @@ if system() == 'Windows':
             self.inStruct = '>x'
             self.outStruct = self.device.outStruct
             self.events = []
+            self.layout_events = events
             self.bytestring = bytestring
             #a vJoy controller has up to 8 axis with fixed names, and 128 buttons with no names.
             #TODO: Improve mapping between uinput events and vJoy controls.
@@ -139,6 +146,11 @@ if system() == 'Windows':
         def close(self):
             self.device.close()
             self.bytestring = b''
+        def rest(self):
+            self.buttons = 0
+            for i, e in enumerate([e for e in self.layout_events if e[0] == 0x03][:len(self.axes)]):
+                self.axes[i] = abs_rest_value(e) + 1
+            self.flush()
 
 class Service:
     sock = None
@@ -151,7 +163,7 @@ class Service:
     dt = 0.006
     tdelta_max = 2
 
-    def __init__(self, devname='Yoke', devid='1', iface='auto', port=0, bufsize=64, client_path=DEFAULT_CLIENT_PATH):
+    def __init__(self, devname='Yoke', devid='1', iface='auto', port=0, bufsize=64, client_path=DEFAULT_CLIENT_PATH, keep=None):
         self.dev = Device(devid, devname)
         self.name = devname
         self.devid = devid
@@ -160,6 +172,35 @@ class Service:
         self.bufsize = bufsize
         self.client_path = client_path
         self.status_length = bufsize
+        # File that remembers the last layout. With it, the joystick exists before the phone connects and
+        # stays when it disconnects, for programs that only look for joysticks when they start.
+        self.keep = keep
+        if keep:
+            try:
+                with open(keep, 'rb') as f:
+                    self.set_layout(f.read().strip())
+                print('Joystick "{}" is ready with the last layout; the phone can connect at any time.'.format(self.dev.name))
+            except FileNotFoundError:
+                print('No remembered layout yet; the joystick appears when the phone connects.')
+            except (AttributeError, UnicodeDecodeError):
+                print('Remembered layout is invalid, ignored.')
+
+    def set_layout(self, m):
+        codes = m.decode(encoding='UTF-8').split(',')
+        # Expand aliases per code; substring replacement would turn e.g. 'b10' into 'BTN_GAMEPAD0'.
+        v = ','.join(EVENTS.ALIAS.get(c, c) for c in codes).split(',')
+        events = [getattr(EVENTS, n) for n in v]
+        self.dev.close()
+        self.dev = Device(self.devid, self.name, events, m)
+
+    def release(self):
+        # The phone is gone: keep the joystick if asked to, otherwise remove it.
+        self.status_length = self.bufsize
+        if self.dev.bytestring != b'':
+            if self.keep:
+                self.dev.rest()
+            else:
+                self.dev.close()
 
     def preprocess(self, message):
         try:
@@ -213,6 +254,8 @@ class Service:
             trecv = perf_counter()
             irecv = 0
             connection = None
+            # With a kept joystick, each new connection may still announce its layout.
+            fresh = bool(self.keep)
             print('\nTo connect select "{}" on your device,'.format(netname))
             print('or connect manually to "{}:{}"'.format(adr, port))
             print('Press Ctrl+C to exit.')
@@ -232,29 +275,38 @@ class Service:
                         # The first byte of a message tells us its general content:
                         # NULL BYTE: status report from the game controller.
                         if (m[0] == 0):
+                            if fresh:
+                                if len(m) != self.dev.inStruct.size:
+                                    continue  # wait for the layout
+                                fresh = False
+                                self.status_length = self.dev.inStruct.size
+                                print('Phone is controlling the joystick.')
                             for ev, val in zip(self.dev.events, self.preprocess(m)):
                                 self.dev.emit(ev, val)
                             self.dev.flush()
                         # 0xFF BYTE: request for disconnection. Same effect as a timeout.
                         elif (m[0] == 255):
-                            print('Disconnected by request. Device destroyed.')
-                            self.status_length = self.bufsize
-                            self.dev.close()
+                            print('Disconnected by request. Device {}.'.format('kept' if self.keep else 'destroyed'))
+                            self.release()
                             break
                         # ANYTHING ELSE: information for a new layout.
                         # If there is no registered device, it registers a new device.
                         # If the device is already registered, check bytestrings. If they appear to match, ignore.
                         # If they don't match, print an error message and don't acknowledge.
                         else:
-                            if self.dev.bytestring == b'':
+                            if fresh and m == self.dev.bytestring:
+                                fresh = False
+                                self.status_length = self.dev.inStruct.size
+                                print('Phone is controlling the joystick.')
+                            elif fresh or self.dev.bytestring == b'':
                                 try:
-                                    codes = m.decode(encoding='UTF-8').split(',')
-                                    # Expand aliases per code; substring replacement would turn e.g. 'b10' into 'BTN_GAMEPAD0'.
-                                    v = ','.join(EVENTS.ALIAS.get(c, c) for c in codes).split(',')
-                                    events = [getattr(EVENTS, n) for n in v]
-                                    self.dev.close()
-                                    self.dev = Device(self.devid, self.name, events, m)
+                                    self.set_layout(m)
+                                    fresh = False
                                     print('New control layout chosen.')
+                                    if self.keep:
+                                        with open(self.keep, 'wb') as f:
+                                            f.write(m)
+                                        print('Phone is controlling the joystick.')
                                     self.status_length = self.dev.inStruct.size
                                     # HOTFIXES FOR WINDOWS.
                                     # Its websocket seem to lose packets on a predictable fashion, or create latency.
@@ -282,8 +334,7 @@ class Service:
                 if connection is not None and tdelta > self.tdelta_max:
                     print('Timeout ({} seconds), disconnected.'.format(self.tdelta_max))
                     print('  (listened {} times per second)'.format(int(irecv/tdelta)))
-                    self.status_length = self.bufsize
-                    if self.dev.bytestring != b'': self.dev.close()
+                    self.release()
                     break
 
                 sleep(self.dt)
